@@ -1,5 +1,5 @@
 // @description Hides people you pick from your client: messages, members, DMs, typing, voice, reactions
-// @version 0.4.3
+// @version 0.4.4
 // @author you
 // @permissions gateway discord messages
 "use strict";
@@ -28,7 +28,7 @@ let page = null;
 // written to the plugin's own storage so it can be read off disk without
 // opening a console.
 const diag = {
-  v: "0.4.3",
+  v: "0.4.4",
   at: "",
   platform: "",
   gatewayNames: [],
@@ -76,16 +76,20 @@ const settings = phoenix.settings.define({
   enabled: { type: "switch", title: "Hide these people", default: true },
   query: {
     type: "text",
-    title: "Add by ID, link, or name",
+    title: "Search to hide",
     description:
-      "A snowflake or a discord.com/users/ link adds right away. A name needs the search button, and on a phone the keyboard's go key first.",
+      "Type part of a name, then press the keyboard's go key: the names that start with it open right away. A pasted user ID or discord.com/users/ link adds without searching.",
     onChange(value) {
       const direct = directId(value);
-      if (direct) add(direct, direct);
+      if (direct) {
+        add(direct, direct);
+        return;
+      }
+      if (idText(value).trim()) search().catch((err) => log.warn(`search: ${err}`));
     },
   },
-  search: { type: "button", title: "Search names and add", onPress: searchAndAdd },
-  manage: { type: "button", title: "Manage hidden people", onPress: manage },
+  search: { type: "button", title: "Search this name again", onPress: search },
+  manage: { type: "button", title: "Who is hidden", onPress: manage },
   memberList: {
     type: "switch",
     title: "Hide in the member list",
@@ -101,13 +105,13 @@ const settings = phoenix.settings.define({
   },
   erase: {
     type: "button",
-    title: "Erase what this device already stored",
-    description: "Runs on its own when you add someone. The toast says how many rows the app deleted.",
+    title: "Remove what this device stored",
+    description: "Runs on its own when you add someone. Use it again after a server sync brings their rows back.",
     onPress: () => {
       sweepAll().catch((err) => log.warn(`sweep: ${err}`));
     },
   },
-  debug: { type: "button", title: "Log what this build exposes", onPress: logBuild },
+  debug: { type: "button", title: "Copy what this build exposes", onPress: logBuild },
 });
 
 function readStore() {
@@ -751,13 +755,33 @@ function add(id, name) {
     ui.toast("That's your own account, so it's refused");
     return false;
   }
-  if (hidden.has(text)) return true;
-  hidden.set(text, { id: text, name: idText(name) || text, added: Date.now() });
+  const given = idText(name) && idText(name) !== text ? idText(name) : "";
+  if (hidden.has(text)) {
+    ui.toast(`${hidden.get(text)?.name || given || text} is already hidden`);
+    return true;
+  }
+  hidden.set(text, { id: text, name: given || text, added: Date.now() });
   writeStore();
+  ui.toast(`Hiding ${given || text}`);
+  log.info(`hidden ${given || text} (${text})`);
+  // Everything after this is this device's own history, not Discord's.
   syncDmsFromCache(text, true).catch((err) => log.warn(`pinning their DMs: ${err}`));
-  eraseCached(text).catch((err) => log.warn(`erasing their rows: ${err}`));
-  ui.toast(`Hiding ${idText(name) || text}`);
-  log.info(`hidden ${idText(name) || text} (${text})`);
+  eraseCached(text)
+    .then((erased) => {
+      if (erased) ui.toast(`${erased} of their rows this device had are gone`);
+    })
+    .catch((err) => log.warn(`erasing their rows: ${err}`));
+  if (!given) {
+    cachedName(text)
+      .then((found) => {
+        const row = hidden.get(text);
+        if (!row || !found || row.name !== text) return;
+        row.name = found;
+        writeStore();
+        ui.toast(`${text} is ${found}`);
+      })
+      .catch(() => {});
+  }
   return true;
 }
 
@@ -795,6 +819,19 @@ async function cacheRows(sql, ...args) {
     log.warn(`search: ${err}`);
     return [];
   }
+}
+
+// A person added by pasted ID would otherwise sit on the list as 19 digits, which
+// reads like nothing happened. Phoenix's cache usually knows the name already.
+async function cachedName(id) {
+  const rows = await cacheRows(
+    `SELECT ${cacheAt("username")} AS username, ` +
+      `COALESCE(NULLIF(${cacheAt("global_name")}, ''), ${cacheAt("username")}) AS name ` +
+      `FROM users WHERE CAST(k AS TEXT) = ?`,
+    idText(id).padStart(20, "0")
+  );
+  const row = rows?.[0];
+  return row?.name || row?.username || "";
 }
 
 // The DM sidebar is drawn from Phoenix's own cache, which no filter above ever
@@ -1009,11 +1046,12 @@ async function eraseCached(id) {
 async function sweepAll() {
   let total = 0;
   for (const id of [...hidden.keys()]) total += await eraseCached(id);
+  // The numbers belong in the log line eraseCached wrote; this only answers the question
+  // the button was pressed with.
   ui.toast(
     total
-      ? `${diag.local.ok} rows the app deleted, ${diag.local.no} refused; left in cache: ` +
-        `${diag.erased.after} messages, ${diag.erased.dmsLeft} DMs, ${diag.erased.friendsLeft} friends`
-      : "Nothing cached to remove"
+      ? `${total} of their rows this device had are gone`
+      : "This device has nothing stored of them"
   );
   return total;
 }
@@ -1087,7 +1125,7 @@ async function cacheMatches(key) {
 }
 
 async function pickPerson(people, title) {
-  const picked = await ui.choose({ title, options: people.map(label) });
+  const picked = await ui.choose({ title, options: people.map(choiceLabel) });
   if (picked < 0) return false;
   const chosen = people[picked];
   if (!chosen) return false;
@@ -1141,10 +1179,30 @@ async function liveSearch(query) {
   await pickPerson(people, `Members of ${guild.name}`);
 }
 
+// Ranked so the person you meant is at the top: the exact name you typed, then names
+// starting with it, then your friends, then everybody else the cache happens to know.
+function rankPeople(people, key) {
+  const score = (p) => {
+    const name = String(p.name).toLowerCase();
+    if (name === key) return 0;
+    if (name.startsWith(key)) return 1;
+    if (String(p.tag).toLowerCase() === `@${key}`) return 1;
+    if (p.where === "your friend") return 2;
+    return 3;
+  };
+  return people.sort(
+    (a, b) => score(a) - score(b) || String(a.name).localeCompare(String(b.name))
+  );
+}
+
+function choiceLabel(p) {
+  return label(p) + (hidden.has(p.id) ? "  ·  already hidden" : "");
+}
+
 async function searchAndAdd() {
   const query = idText(settings.query).trim();
   if (!query) {
-    ui.toast("Type a name, an ID, or a link first");
+    ui.toast("Type part of a name, or paste a user ID");
     return;
   }
   const direct = directId(query);
@@ -1157,19 +1215,23 @@ async function searchAndAdd() {
     ui.toast("Type some of their name");
     return;
   }
-  const people = [...(await cacheMatches(key)).values()];
+  const people = rankPeople([...(await cacheMatches(key)).values()], key);
   if (people.length === 0) {
-    // The cache only holds people this device drew recently, so coming up empty says
-    // nothing about whether the person exists. Keep going with the same text instead of
-    // stopping at a chooser nobody can answer.
+    // An empty cache only says this device never drew that person. Keep going with the
+    // same text instead of stopping at a list nobody can pick from.
     ui.toast(`Nobody cached as "${query}", so searching servers`);
     await liveSearch(query);
     return;
   }
-  const options = people.slice(0, 24).map(label);
+  const options = people.slice(0, 24).map(choiceLabel);
   const escalate = options.length;
-  options.push("Not here? Search a server's member list");
-  const picked = await ui.choose({ title: `Who is "${query}"? (${people.length})`, options });
+  options.push("Not listed? Search a server's member list");
+  const picked = await ui.choose({
+    title: people.length === 1
+      ? `This matches "${query}"`
+      : `${people.length} names match "${query}"`,
+    options,
+  });
   if (picked < 0) return;
   if (picked === escalate) {
     await liveSearch(query);
@@ -1179,30 +1241,55 @@ async function searchAndAdd() {
   if (chosen) add(chosen.id, chosen.name);
 }
 
+function search() {
+  return searchAndAdd().catch((err) => log.warn(`search: ${err}`));
+}
+
 function manage() {
-  const rows = [...hidden.values()];
+  const rows = [...hidden.values()].sort((a, b) =>
+    String(a.name).localeCompare(String(b.name))
+  );
   if (rows.length === 0) {
-    ui.toast("Nobody is hidden yet");
+    ui.toast("Nobody hidden yet - type a name in the field above");
     return null;
   }
   page = ui.openPage({
-    title: `Hidden people (${rows.length})`,
-    sections: rows.map((row) => ({
-      type: "buttons",
-      title: `${row.name}  -  ${row.id}`,
-      buttons: [
-        { label: "Copy ID", onPress: () => ui.copy(row.id) },
-        {
-          label: "Show again",
-          danger: true,
-          onPress: () => {
-            remove(row.id);
-            if (page) page.close();
-            page = null;
+    title: `${rows.length} hidden on this device`,
+    sections: [
+      {
+        type: "text",
+        text: "Only this device stops drawing them. Discord still counts them online and in member totals.",
+      },
+      ...rows.map((row) => ({
+        type: "buttons",
+        title: `${row.name}  ·  ${row.id}`,
+        buttons: [
+          { label: "Copy ID", onPress: () => ui.copy(row.id) },
+          {
+            label: "Show again",
+            danger: true,
+            onPress: () => {
+              remove(row.id);
+              if (page) page.close();
+              page = null;
+            },
           },
-        },
-      ],
-    })),
+        ],
+      })),
+      {
+        type: "buttons",
+        title: "This device",
+        buttons: [
+          {
+            label: "Remove what this device stored",
+            onPress: () => {
+              sweepAll().catch((err) => log.warn(`sweep: ${err}`));
+            },
+          },
+          { label: "Search the typed name again", onPress: search },
+        ],
+      },
+    ],
   });
   return page;
 }
