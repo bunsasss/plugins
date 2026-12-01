@@ -1,5 +1,5 @@
 // @description Hides people you pick from your client: messages, members, DMs, typing, voice, reactions
-// @version 0.4.2
+// @version 0.4.3
 // @author you
 // @permissions gateway discord messages
 "use strict";
@@ -28,8 +28,9 @@ let page = null;
 // written to the plugin's own storage so it can be read off disk without
 // opening a console.
 const diag = {
-  v: "0.4.2",
+  v: "0.4.3",
   at: "",
+  platform: "",
   gatewayNames: [],
   hooked: [],
   missing: [],
@@ -77,7 +78,7 @@ const settings = phoenix.settings.define({
     type: "text",
     title: "Add by ID, link, or name",
     description:
-      "A snowflake or a discord.com/users/ link adds right away. A name needs the search button: it prefers exact matches, then falls back to a server's live member list.",
+      "A snowflake or a discord.com/users/ link adds right away. A name needs the search button, and on a phone the keyboard's go key first.",
     onChange(value) {
       const direct = directId(value);
       if (direct) add(direct, direct);
@@ -1099,7 +1100,7 @@ async function liveSearch(query) {
     .map(([id, name]) => ({ id, name }))
     .sort((a, b) => a.name.localeCompare(b.name));
   if (guilds.length === 0) {
-    ui.toast("No servers to search in");
+    ui.toast("Nothing cached and no server to search: paste their ID, or use a message's menu");
     return;
   }
   const picked = await ui.choose({ title: "Search whose member list?", options: guilds.map((g) => g.name) });
@@ -1157,24 +1158,21 @@ async function searchAndAdd() {
     return;
   }
   const people = [...(await cacheMatches(key)).values()];
-  const options = people.slice(0, 24).map(label);
-  const escalate = options.length;
-  options.push(people.length === 0 ? "Search a server's full member list" : "Not here? Search a server's member list");
-  const hint = options.length;
-  if (people.length === 0) options.push("Use a message's menu instead");
-  const picked = await ui.choose({
-    title: people.length === 0
-      ? `Nothing cached as "${query}"`
-      : `Who is "${query}"? (${people.length})`,
-    options,
-  });
-  if (picked < 0) return;
-  if (picked === escalate) {
+  if (people.length === 0) {
+    // The cache only holds people this device drew recently, so coming up empty says
+    // nothing about whether the person exists. Keep going with the same text instead of
+    // stopping at a chooser nobody can answer.
+    ui.toast(`Nobody cached as "${query}", so searching servers`);
     await liveSearch(query);
     return;
   }
-  if (picked === hint) {
-    ui.toast("Open one of their messages, then pick Hide this person");
+  const options = people.slice(0, 24).map(label);
+  const escalate = options.length;
+  options.push("Not here? Search a server's member list");
+  const picked = await ui.choose({ title: `Who is "${query}"? (${people.length})`, options });
+  if (picked < 0) return;
+  if (picked === escalate) {
+    await liveSearch(query);
     return;
   }
   const chosen = people[picked];
@@ -1275,6 +1273,7 @@ if (gateway.ready) {
 }
 
 diag.gatewayNames = Object.keys(gateway);
+diag.platform = idText(phoenix.platform) || "unknown";
 diag.at = new Date().toISOString();
 
 // Hook by name, one explicit call per surface, so a build that does not expose
@@ -1360,8 +1359,9 @@ try {
 saveDiag();
 
 ui.addMessageAction({
+  // No `icon`: the only drawable names the docs prove are Phoenix's own, and a phone
+  // shows nothing for one it cannot resolve.
   label: "Hide this person",
-  icon: "res://ic_mana_chat_eye",
   danger: true,
   visible(ctx) {
     const id = userIdOf(ctx?.message);
@@ -1376,7 +1376,6 @@ ui.addMessageAction({
 
 ui.addMessageAction({
   label: "Show this person again",
-  icon: "res://ic_mana_eye_plus",
   visible(ctx) {
     return isHidden(userIdOf(ctx?.message));
   },
