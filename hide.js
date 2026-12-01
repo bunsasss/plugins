@@ -1,5 +1,5 @@
 // @description Hides people you pick from your client: messages, members, DMs, typing, voice, reactions
-// @version 0.4.4
+// @version 0.4.5
 // @author you
 // @permissions gateway discord messages
 "use strict";
@@ -23,12 +23,13 @@ const reported = new Set();
 const lists = new Map();
 let me = null;
 let page = null;
+let profileTab = null;
 
 // Temporary self-report. Everything in here is observation only, and it is
 // written to the plugin's own storage so it can be read off disk without
 // opening a console.
 const diag = {
-  v: "0.4.4",
+  v: "0.4.5",
   at: "",
   platform: "",
   gatewayNames: [],
@@ -46,6 +47,9 @@ const diag = {
     before: 0, after: 0, rooms: 0, dmsLeft: 0, friends: 0, friendsLeft: 0, log: [],
   },
   local: { api: false, ok: 0, no: 0, threw: 0, errors: [] },
+  cache: { tables: [], counts: {}, keys: [], errs: [] },
+  api: { rooms: "", names: "", guilds: "" },
+  entry: {},
   state: {},
 };
 
@@ -73,12 +77,12 @@ function notePath(res) {
 }
 
 const settings = phoenix.settings.define({
-  enabled: { type: "switch", title: "Hide these people", default: true },
+  enabled: { type: "switch", title: "Hiding is on", default: true },
   query: {
     type: "text",
-    title: "Search to hide",
+    title: "Hide someone",
     description:
-      "Type part of a name, then press the keyboard's go key: the names that start with it open right away. A pasted user ID or discord.com/users/ link adds without searching.",
+      "Type part of a name, or paste a user ID or profile link, then press go on the keyboard. Names that start with what you typed open right away. You can also hide from their profile or from a message's menu.",
     onChange(value) {
       const direct = directId(value);
       if (direct) {
@@ -88,25 +92,25 @@ const settings = phoenix.settings.define({
       if (idText(value).trim()) search().catch((err) => log.warn(`search: ${err}`));
     },
   },
-  search: { type: "button", title: "Search this name again", onPress: search },
+  search: { type: "button", title: "Search that name again", onPress: search },
   manage: { type: "button", title: "Who is hidden", onPress: manage },
   memberList: {
     type: "switch",
-    title: "Hide in the member list",
+    title: "Member list",
     description:
       "Gives up on a list whose rows do not line up, so the bar stays correct and refills on the next sync.",
     default: true,
   },
   mentions: {
     type: "switch",
-    title: "Blank out their @mentions",
+    title: "@mentions",
     description: "Their mention in someone else's message reads as @hidden",
     default: true,
   },
   erase: {
     type: "button",
-    title: "Remove what this device stored",
-    description: "Runs on its own when you add someone. Use it again after a server sync brings their rows back.",
+    title: "Clear what this device stored",
+    description: "Runs on its own when you hide someone. Use it again after a server sync brings their rows back.",
     onPress: () => {
       sweepAll().catch((err) => log.warn(`sweep: ${err}`));
     },
@@ -749,6 +753,16 @@ function directId(value) {
   return /^\d{15,25}$/.test(text) ? text : null;
 }
 
+// A pressed profile button has to change the button, or the press reads as doing
+// nothing. `update` re-runs the tab's render; older builds only have the first page.
+function refreshProfileTab() {
+  try {
+    profileTab?.update?.();
+  } catch (err) {
+    log.warn(`profile tab refresh: ${err}`);
+  }
+}
+
 function add(id, name) {
   const text = idText(id);
   if (me && text === me) {
@@ -764,8 +778,9 @@ function add(id, name) {
   writeStore();
   ui.toast(`Hiding ${given || text}`);
   log.info(`hidden ${given || text} (${text})`);
+  refreshProfileTab();
   // Everything after this is this device's own history, not Discord's.
-  syncDmsFromCache(text, true).catch((err) => log.warn(`pinning their DMs: ${err}`));
+  roomsOf(text).catch((err) => log.warn(`pinning their DMs: ${err}`));
   eraseCached(text)
     .then((erased) => {
       if (erased) ui.toast(`${erased} of their rows this device had are gone`);
@@ -778,6 +793,7 @@ function add(id, name) {
         if (!row || !found || row.name !== text) return;
         row.name = found;
         writeStore();
+        refreshProfileTab();
         ui.toast(`${text} is ${found}`);
       })
       .catch(() => {});
@@ -804,6 +820,7 @@ function remove(id) {
   writeStore();
   ui.toast(`Showing ${row?.name || text} again on the next reload`);
   log.info(`unhid ${row?.name || text} (${text})`);
+  refreshProfileTab();
 }
 
 // ---- name search ----------------------------------------------------------
@@ -816,7 +833,105 @@ async function cacheRows(sql, ...args) {
   try {
     return (await phoenix.stores.sql(sql, ...args)) ?? [];
   } catch (err) {
+    // Only the shape of the failure lands here, never a row: without this a cache the
+    // app will not open looks exactly like a cache with nothing in it.
+    if (diag.cache.errs.length < 6) diag.cache.errs.push(`${String(err).slice(0, 120)}`);
     log.warn(`search: ${err}`);
+    return [];
+  }
+}
+
+// Does this build's cache hold anything at all, and what do its keys look like? Every
+// cache-backed feature (name search, DM pinning, the sweep) reads the padding and the
+// table set from this, so one load tells us whether they are dead or just empty.
+const CACHE_TABLES = ["users", "members", "channels", "messages", "relationships", "guilds"];
+async function probeCache() {
+  if (!phoenix.stores) {
+    diag.cache.errs.push("no stores on this build");
+    return diag.cache;
+  }
+  const tables = await cacheRows(`SELECT name FROM sqlite_master WHERE type = 'table'`);
+  diag.cache.tables = [...new Set(tables.map((row) => idText(row?.name)))].filter(Boolean).slice(0, 60);
+  const counts = {};
+  for (const table of CACHE_TABLES) {
+    if (diag.cache.tables.length && !diag.cache.tables.includes(table)) {
+      counts[table] = -1;
+      continue;
+    }
+    const rows = await cacheRows(`SELECT count(*) AS c FROM ${table}`);
+    counts[table] = Number(rows?.[0]?.c ?? -1);
+  }
+  diag.cache.counts = counts;
+  // Digit-masked key shapes: enough to see the padding, no real id written to disk.
+  const keys = await cacheRows(`SELECT CAST(k AS TEXT) AS k FROM users LIMIT 3`);
+  diag.cache.keys = (keys ?? []).map((row) => idText(row?.k).replace(/\d/g, "0")).filter(Boolean).slice(0, 3);
+  saveDiag();
+  return diag.cache;
+}
+
+// Read a person's name without the cache: a pasted ID has to turn into a name on a
+// phone whose cache is empty, or the list reads like a pile of digits.
+async function apiUser(id) {
+  const text = idText(id);
+  if (!text || !phoenix.discord?.get) return null;
+  try {
+    const res = await phoenix.discord.get(`/users/${text}`);
+    if (!res?.ok) {
+      diag.api.names = `users ${res?.status ?? "?"}`;
+      return null;
+    }
+    const user = res.json?.();
+    return user?.id ? { id: String(user.id), name: user.global_name || user.username || text } : null;
+  } catch (err) {
+    diag.api.names = `users: ${String(err).slice(0, 60)}`;
+    return null;
+  }
+}
+
+// The DM rooms of a person, from the endpoint the app itself uses. On a phone with an
+// empty cache this is the only way to learn a room exists before it is opened.
+async function apiRooms(id) {
+  const text = idText(id);
+  if (!text || !phoenix.discord?.get) return 0;
+  try {
+    const res = await phoenix.discord.get("/users/@me/channels");
+    if (!res?.ok) {
+      diag.api.rooms = `channels ${res?.status ?? "?"}`;
+      return 0;
+    }
+    const list = res.json?.();
+    let found = 0;
+    for (const channel of Array.isArray(list) ? list : []) {
+      if (channel?.type === 1 && dmPeers(channel).includes(text)) found += 1;
+    }
+    // Same filter the response hook uses: it pins every room of a hidden person.
+    rewriteDmList(list);
+    diag.api.rooms = `rooms ${found}`;
+    return found;
+  } catch (err) {
+    diag.api.rooms = `channels: ${String(err).slice(0, 60)}`;
+    return 0;
+  }
+}
+
+// Which servers the account is in, without the cache, for the live name search.
+async function apiGuilds() {
+  if (!phoenix.discord?.get) return [];
+  try {
+    const res = await phoenix.discord.get("/users/@me/guilds");
+    if (!res?.ok) {
+      diag.api.guilds = `guilds ${res?.status ?? "?"}`;
+      return [];
+    }
+    const list = res.json?.();
+    const out = new Map();
+    for (const guild of Array.isArray(list) ? list : []) {
+      if (guild?.id) out.set(String(guild.id), String(guild.name || guild.id).slice(0, 40));
+    }
+    diag.api.guilds = `${out.size} from the api`;
+    return [...out.entries()];
+  } catch (err) {
+    diag.api.guilds = `guilds: ${String(err).slice(0, 60)}`;
     return [];
   }
 }
@@ -827,11 +942,13 @@ async function cachedName(id) {
   const rows = await cacheRows(
     `SELECT ${cacheAt("username")} AS username, ` +
       `COALESCE(NULLIF(${cacheAt("global_name")}, ''), ${cacheAt("username")}) AS name ` +
-      `FROM users WHERE CAST(k AS TEXT) = ?`,
-    idText(id).padStart(20, "0")
+      `FROM users WHERE CAST(k AS TEXT) IN (?, ?)`,
+    idText(id).padStart(20, "0"), idText(id)
   );
   const row = rows?.[0];
-  return row?.name || row?.username || "";
+  if (row?.name || row?.username) return row.name || row.username;
+  const viaApi = await apiUser(id);
+  return viaApi?.name || "";
 }
 
 // The DM sidebar is drawn from Phoenix's own cache, which no filter above ever
@@ -1066,6 +1183,9 @@ async function knownGuilds() {
   for (const row of rows) {
     if (row.id && row.name) guildNames.set(unpad(row.id), String(row.name).slice(0, 40));
   }
+  if (!guildNames.size) {
+    for (const [id, name] of await apiGuilds()) guildNames.set(id, name);
+  }
   return guildNames;
 }
 
@@ -1281,12 +1401,12 @@ function manage() {
         title: "This device",
         buttons: [
           {
-            label: "Remove what this device stored",
+            label: "Clear what this device stored",
             onPress: () => {
               sweepAll().catch((err) => log.warn(`sweep: ${err}`));
             },
           },
-          { label: "Search the typed name again", onPress: search },
+          { label: "Search that name again", onPress: search },
         ],
       },
     ],
@@ -1313,6 +1433,12 @@ function logBuild() {
       `api ${diag.local.api ? "present" : "absent"}`
   );
   log.info(`their cache rows: ${diag.erased.before} before a sweep, ${diag.erased.after} after`);
+  log.info(
+    `cache: ${Object.entries(diag.cache.counts).map(([one, n]) => `${one} ${n}`).join(", ") || "unreadable"}` +
+      `; keys ${diag.cache.keys.join("/") || "none"}; errs ${diag.cache.errs.join(" | ") || "none"}`
+  );
+  log.info(`api reads: ${diag.api.rooms || "-"} | ${diag.api.names || "-"} | ${diag.api.guilds || "-"}`);
+  log.info(`entry points: commands ${diag.entry.commands || "-"}, profile tab ${diag.entry.profileTab || "-"}`);
   log.info(
     `their other rows: ${diag.erased.rooms} DMs -> ${diag.erased.dmsLeft} left, ` +
       `${diag.erased.friends} friend rows -> ${diag.erased.friendsLeft} left`
@@ -1433,12 +1559,19 @@ try {
   diag.responseErr.push(`tracing paths: ${err}`);
 }
 
+async function roomsOf(text) {
+  const pinned = await syncDmsFromCache(text, true);
+  if (pinned) return pinned;
+  return apiRooms(text);
+}
+
 // Pin the DM channels of everyone already on the list, and erase what the client
 // already stored of them so the sweep settles before the next open.
 (async () => {
+  await probeCache();
   await freePinnedGroups();
   for (const id of [...hidden.keys()]) {
-    await syncDmsFromCache(id, true);
+    await roomsOf(id);
     await eraseCached(id);
   }
 })().catch((err) => log.warn(`seeding DMs: ${err}`));
@@ -1471,6 +1604,102 @@ ui.addMessageAction({
     if (id) remove(id);
   },
 });
+
+// ---- entry points that need no settings page ------------------------------
+// A phone makes the settings page three taps and a keyboard away, so the same actions
+// live where the person already is: their profile, a message, the message box.
+
+async function resolvePerson(input) {
+  const direct = directId(input);
+  if (direct) return { id: direct, name: (await cachedName(direct)) || direct };
+  const key = idText(input).toLowerCase().replace(/[%_[\]]/g, "").trim();
+  if (!key) {
+    ui.toast("Type a name or a user id after the command");
+    return null;
+  }
+  const people = rankPeople([...(await cacheMatches(key)).values()], key);
+  if (people.length === 0) {
+    await liveSearch(idText(input).trim());
+    return null;
+  }
+  if (people.length === 1) return people[0];
+  const picked = await ui.choose({
+    title: `${people.length} names match "${idText(input).trim()}"`,
+    options: people.slice(0, 24).map(choiceLabel),
+  });
+  return people[picked] ?? null;
+}
+
+function registerCommands() {
+  if (!phoenix.commands?.register) {
+    diag.entry.commands = "absent";
+    return;
+  }
+  try {
+    phoenix.commands.register({
+      name: "hide",
+      description: "Hide somebody on this device",
+      async execute(args) {
+        const person = await resolvePerson(args);
+        if (person) add(person.id, person.name);
+      },
+    });
+    phoenix.commands.register({
+      name: "unhide",
+      description: "Stop hiding somebody on this device",
+      async execute(args) {
+        const person = await resolvePerson(args);
+        if (person) remove(person.id);
+      },
+    });
+    phoenix.commands.register({
+      name: "hidden",
+      description: "People this device hides",
+      execute() {
+        manage();
+      },
+    });
+    diag.entry.commands = "hide, unhide, hidden";
+  } catch (err) {
+    log.warn(`commands: ${err}`);
+    diag.entry.commands = `failed: ${String(err).slice(0, 40)}`;
+  }
+}
+
+function registerProfileTab() {
+  if (!ui.addProfileTab) {
+    diag.entry.profileTab = "absent";
+    return;
+  }
+  try {
+    profileTab = ui.addProfileTab({
+      title: "Hidden",
+      render(ctx) {
+        const id = idText(ctx?.userId);
+        if (!id) return [{ type: "text", text: "Nobody on this profile" }];
+        if (isSelf(id)) return [{ type: "text", text: "This is you" }];
+        const row = hidden.get(id);
+        if (row) {
+          return [
+            { type: "text", text: `${row.name} is hidden on this device` },
+            { type: "button", label: "Show them again", onPress: () => remove(id) },
+          ];
+        }
+        return [
+          { type: "button", label: "Hide this person", danger: true, onPress: () => add(id, "") },
+          { type: "text", text: "Only this device stops drawing them" },
+        ];
+      },
+    });
+    diag.entry.profileTab = "added";
+  } catch (err) {
+    log.warn(`profile tab: ${err}`);
+    diag.entry.profileTab = `failed: ${String(err).slice(0, 40)}`;
+  }
+}
+
+registerCommands();
+registerProfileTab();
 
 phoenix.onUnload(() => {
   if (page) page.close();
